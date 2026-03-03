@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>架電リスト</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 24px; max-width: 1100px; }
+    .row { display:flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    input, select, textarea { padding: 10px; }
+    input[type="text"] { width: 360px; }
+    button { padding: 10px 14px; cursor:pointer; }
+    table { width:100%; border-collapse: collapse; margin-top: 14px; }
+    th, td { border-bottom: 1px solid #ddd; padding: 10px; text-align:left; vertical-align: top; }
+    .pill { padding: 3px 10px; border-radius: 999px; background: #f2f2f2; display:inline-block; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .small { font-size: 12px; opacity: .8; }
+  </style>
+</head>
+<body>
+  <h1>インサイドセールス架電リスト</h1>
+
+  <div class="row">
+    <input id="q" type="text" placeholder="検索（会社名/メモ/電話）">
+    <button id="reload">再読込</button>
+  </div>
+
+  <h2>CSVインポート</h2>
+  <p class="small">
+    CSVヘッダ例：company_name,phone,memo<br>
+    例：株式会社テスト,0312345678,受付突破狙い
+  </p>
+  <input id="csv" type="file" accept=".csv" />
+  <button id="import">インポート</button>
+
+  <h2>企業一覧</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>会社名</th>
+        <th>電話</th>
+        <th>ステータス</th>
+        <th>メモ</th>
+        <th>操作</th>
+      </tr>
+    </thead>
+    <tbody id="tbody"></tbody>
+  </table>
+
+  <script>
+    const tbody = document.getElementById("tbody");
+    const q = document.getElementById("q");
+
+    async function api(path, opts) {
+      const res = await fetch(path, opts);
+      if (!res.ok) throw new Error(await res.text());
+      return res.json();
+    }
+
+    function escapeHtml(s) {
+      return (s ?? "").replace(/[&<>"']/g, c => ({
+        "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"
+      }[c]));
+    }
+
+    async function load() {
+      tbody.innerHTML = `<tr><td colspan="5">読み込み中...</td></tr>`;
+      const query = encodeURIComponent(q.value.trim());
+      const data = await api(`/api/companies?q=${query}`);
+      if (data.items.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="5">該当なし</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = data.items.map(c => `
+        <tr>
+          <td>${escapeHtml(c.company_name)}</td>
+          <td class="mono">
+            <a href="#" data-phone="${escapeHtml(c.phone)}">${escapeHtml(c.phone)}</a>
+            <div class="small">クリックでコピー</div>
+          </td>
+          <td><span class="pill">${escapeHtml(c.status)}</span></td>
+          <td>${escapeHtml(c.memo ?? "")}</td>
+          <td>
+            <select data-status-id="${c.id}">
+              ${["未架電","不在","受付突破","担当接続","折返し","NG","アポ"].map(s => `
+                <option value="${s}" ${s===c.status ? "selected":""}>${s}</option>
+              `).join("")}
+            </select>
+          </td>
+        </tr>
+      `).join("");
+
+      // クリックで電話番号コピー
+      tbody.querySelectorAll("a[data-phone]").forEach(a => {
+        a.addEventListener("click", async (e) => {
+          e.preventDefault();
+          const phone = a.getAttribute("data-phone");
+          await navigator.clipboard.writeText(phone);
+          a.textContent = phone + "（コピー済）";
+          setTimeout(() => a.textContent = phone, 900);
+        });
+      });
+
+      // ステータス更新
+      tbody.querySelectorAll("select[data-status-id]").forEach(sel => {
+        sel.addEventListener("change", async () => {
+          const id = sel.getAttribute("data-status-id");
+          const status = sel.value;
+          await api(`/api/companies/${id}/status`, {
+            method: "POST",
+            headers: { "content-type":"application/json" },
+            body: JSON.stringify({ status })
+          });
+          await load();
+        });
+      });
+    }
+
+    document.getElementById("reload").onclick = load;
+    q.addEventListener("input", () => { clearTimeout(window.__t); window.__t=setTimeout(load, 250); });
+
+    // CSVインポート（簡易CSV：カンマ区切り、ダブルクォート未対応の簡易版）
+    document.getElementById("import").onclick = async () => {
+      const file = document.getElementById("csv").files[0];
+      if (!file) return alert("CSVファイルを選択してください");
+      const text = await file.text();
+      const lines = text.split(/\r?\n/).filter(Boolean);
+      const header = lines.shift().split(",").map(s => s.trim());
+      const idxName = header.indexOf("company_name");
+      const idxPhone = header.indexOf("phone");
+      const idxMemo = header.indexOf("memo");
+
+      if (idxName < 0 || idxPhone < 0) {
+        return alert("CSVヘッダに company_name と phone が必要です");
+      }
+
+      const rows = lines.map(line => line.split(",")).map(cols => ({
+        company_name: (cols[idxName] ?? "").trim(),
+        phone: (cols[idxPhone] ?? "").trim(),
+        memo: (idxMemo >= 0 ? (cols[idxMemo] ?? "").trim() : "")
+      })).filter(r => r.company_name && r.phone);
+
+      await api("/api/import", {
+        method: "POST",
+        headers: { "content-type":"application/json" },
+        body: JSON.stringify({ rows })
+      });
+
+      alert(`インポート完了：${rows.length}件`);
+      document.getElementById("csv").value = "";
+      await load();
+    };
+
+    load();
+  </script>
+</body>
+</html>
